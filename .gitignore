@@ -10,6 +10,7 @@ next-env.d.ts
 # Vercel (project link and access token)
 .vercel
 .env*
+!.env.example
 
 # local Claude settings
 .claude/settings.local.json

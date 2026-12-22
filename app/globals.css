@@ -323,6 +323,8 @@ p { margin: 0; }
 .sp-result { text-align: center; padding-top: 72px; }
 .sp-result .disc { margin: 0 auto; display: flex; align-items: center; justify-content: center; width: 96px; height: 96px; border-radius: 9999px; }
 .sp-result .disc--ok { background: var(--success); color: #fff; box-shadow: 0 0 0 8px var(--success-soft); }
+.sp-result .disc--fail { background: var(--destructive); color: #fff; box-shadow: 0 0 0 8px color-mix(in srgb, var(--destructive) 18%, transparent); }
+.sp-result .disc--wait { background: var(--muted); color: var(--primary); }
 .sp-result h1 { margin: 24px 0 0; font-size: 30px; line-height: 36px; font-weight: 600; letter-spacing: -.025em; }
 .sp-result p { margin: 8px auto 0; max-width: 34ch; font-size: 15px; line-height: 1.625; color: var(--muted-foreground); }
 .draw-check path { stroke-dasharray: 24; stroke-dashoffset: 24; animation: spDraw .5s .25s ease-out forwards; }

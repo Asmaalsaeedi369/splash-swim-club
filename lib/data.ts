@@ -96,6 +96,16 @@ export function discountRate(children: number): number {
   return 0;
 }
 
+/* Price for a booking, worked out the same way in the browser and on the server. */
+export function quote(seasonId: string, periodId: string, children: number) {
+  const period = periodsFor(seasonId).find((p) => p.id === periodId) ?? null;
+  const price = period?.price ?? 0;
+  const subtotal = price * children;
+  const rate = discountRate(children);
+  const discount = Math.round(subtotal * rate * 1000) / 1000;
+  return { period, price, subtotal, rate, discount, total: Math.round((subtotal - discount) * 1000) / 1000 };
+}
+
 export function formatKWD(amount: number): string {
   return `${amount.toFixed(3)} KWD`;
 }

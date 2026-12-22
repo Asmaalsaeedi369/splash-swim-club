@@ -2,7 +2,7 @@
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
-import { GROUPS, SEASONS, SHIFTS, discountRate, periodsFor } from "./data";
+import { GROUPS, SEASONS, SHIFTS, quote } from "./data";
 
 export interface Child {
   name: string;
@@ -81,15 +81,12 @@ export function useBooking() {
 export function useSummary() {
   const { booking } = useBooking();
   const season = SEASONS.find((s) => s.id === booking.seasonId) ?? null;
-  const period = season ? periodsFor(season.id).find((p) => p.id === booking.periodId) ?? null : null;
   const shift = SHIFTS.find((s) => s.id === booking.shiftId) ?? null;
   const groups = GROUPS.filter((g) => booking.groupIds.includes(g.id));
   const count = booking.children.length;
-  const price = period?.price ?? 0;
-  const subtotal = price * count;
-  const rate = discountRate(count);
-  const discount = Math.round(subtotal * rate * 1000) / 1000;
-  const total = subtotal - discount;
+  const q = quote(season?.id ?? "", booking.periodId ?? "", count);
+  const period = season ? q.period : null;
+  const { price, subtotal, rate, discount, total } = q;
 
   const classDone = !!(season && period && shift && groups.length);
   const childrenDone =
