@@ -20,6 +20,13 @@ export interface Booking {
   method: PayMethod | null;
   paid: boolean;
   lastRef: string | null; // reference of the booking just paid, for tracking
+  bookingId: string | null; // the saved booking on the server (unpaid until MyFatoorah confirms)
+  bookingKey: string | null; // which choices that saved booking was made from
+}
+
+/* A fingerprint of everything that sets the price, so changed choices get a fresh booking. */
+export function bookingKeyOf(b: Booking) {
+  return JSON.stringify([b.seasonId, b.periodId, b.shiftId, b.children.map((c) => [c.name.trim(), c.groupId])]);
 }
 
 const EMPTY: Booking = {
@@ -31,6 +38,8 @@ const EMPTY: Booking = {
   method: "knet",
   paid: false,
   lastRef: null,
+  bookingId: null,
+  bookingKey: null,
 };
 
 const KEY = "splash-booking";

@@ -1,11 +1,10 @@
 /* Server only: never import this file from a "use client" component. */
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { GROUPS, MAX_CHILDREN, SEASONS, SHIFTS, quote } from "./data";
 
 /*
- * MyFatoorah hosted payment page (API v3), used only on the server.
- * The API key never reaches the browser, and card details never reach this app:
- * the parent types them on MyFatoorah's own page.
+ * MyFatoorah hosted payment page. The API key never reaches the browser, and card details
+ * never reach this app: the parent types them on MyFatoorah's own page.
+ * This file only talks to MyFatoorah; lib/payments.ts decides what that means for a booking.
  */
 
 const TEST_URL = "https://apitest.myfatoorah.com";
@@ -50,152 +49,104 @@ async function call<T>(path: string, init: { method: "GET" | "POST"; body?: unkn
   return json.Data as T;
 }
 
-/* ---- What the browser sends: choices only, never a price ---- */
-
 export type PayMethod = "knet" | "card" | "applepay";
+export const METHOD_CODE: Record<PayMethod, string> = { knet: "KNET", card: "CARD", applepay: "APPLE_PAY" };
 
-export interface BookingChoice {
-  seasonId: string;
-  periodId: string;
-  shiftId: string;
-  groupIds: string[]; // one per child (children's names stay on the phone)
+/* Ask MyFatoorah for a payment page. The amount comes from the booking row, never the browser. */
+export async function createInvoice(o: {
+  amount: number;
+  ref: string;
   method: PayMethod;
-}
-
-const METHOD_CODE: Record<PayMethod, string> = { knet: "KNET", card: "CARD", applepay: "APPLE_PAY" };
-
-export function parseChoice(body: unknown): BookingChoice {
-  const b = (body ?? {}) as Record<string, unknown>;
-  const seasonId = String(b.seasonId ?? "");
-  const periodId = String(b.periodId ?? "");
-  const shiftId = String(b.shiftId ?? "");
-  const method = String(b.method ?? "") as PayMethod;
-  const groupIds = Array.isArray(b.groupIds) ? b.groupIds.map(String) : [];
-  const season = SEASONS.find((s) => s.id === seasonId);
-  if (!season || season.status === "soon") throw new PaymentError("That season isn't open for sign-up.", 400);
-  if (!quote(seasonId, periodId, 1).period) throw new PaymentError("Unknown period.", 400);
-  if (!SHIFTS.some((s) => s.id === shiftId)) throw new PaymentError("Unknown time of day.", 400);
-  if (groupIds.length < 1 || groupIds.length > MAX_CHILDREN || !groupIds.every((g) => GROUPS.some((x) => x.id === g)))
-    throw new PaymentError("Check the children's groups.", 400);
-  if (!(method in METHOD_CODE)) throw new PaymentError("Unknown payment method.", 400);
-  return { seasonId, periodId, shiftId, groupIds, method };
-}
-
-/* The booking rides along with the payment (MetaData), so the return trip needs no database. */
-function toMeta(c: BookingChoice) {
-  return { UDF1: `${c.seasonId}|${c.periodId}|${c.shiftId}`, UDF2: c.groupIds.join(","), UDF3: c.method };
-}
-
-function fromMeta(meta: Record<string, string | null | undefined> | null | undefined): BookingChoice | null {
-  if (!meta?.UDF1 || !meta.UDF2) return null;
-  const [seasonId, periodId, shiftId] = meta.UDF1.split("|");
-  try {
-    return parseChoice({ seasonId, periodId, shiftId, groupIds: meta.UDF2.split(","), method: meta.UDF3 || "card" });
-  } catch {
-    return null;
-  }
-}
-
-export function newRef() {
-  return "SPL-" + Math.floor(10000 + Math.random() * 90000);
-}
-
-/* Step 1: ask MyFatoorah for a payment page. Returns where to send the parent. */
-export async function createPayment(c: BookingChoice, returnUrl: string, webhookUrl?: string) {
-  const { total } = quote(c.seasonId, c.periodId, c.groupIds.length);
-  const ref = newRef();
+  expiresAt: string;
+  returnUrl: string;
+  webhookUrl?: string;
+}) {
   const data = await call<{ InvoiceId: string | number; PaymentURL: string }>("/v3/payments", {
     method: "POST",
     body: {
-      PaymentMethod: METHOD_CODE[c.method],
-      Order: { Amount: total, Currency: "KWD", ExternalIdentifier: ref },
-      IntegrationUrls: { Redirection: returnUrl, ...(webhookUrl ? { Webhook: webhookUrl } : {}) },
+      PaymentMethod: METHOD_CODE[o.method],
+      Order: { Amount: o.amount, Currency: "KWD", ExternalIdentifier: o.ref },
+      PaymentExpiry: new Date(o.expiresAt).toISOString().replace(/\.\d+Z$/, "Z"), // page stops working when the hold ends
+      IntegrationUrls: { Redirection: o.returnUrl, ...(o.webhookUrl ? { Webhook: o.webhookUrl } : {}) },
       Language: "EN",
-      MetaData: toMeta(c),
     },
   });
   if (!/^https:\/\//.test(data.PaymentURL ?? "")) throw new PaymentError("MyFatoorah didn't return a payment page.");
-  return { ref, invoiceId: String(data.InvoiceId), paymentUrl: data.PaymentURL, total };
+  return { invoiceId: String(data.InvoiceId), paymentUrl: data.PaymentURL };
 }
 
-/* ---- Step 2: after the parent comes back, ask MyFatoorah what really happened ---- */
-
-interface PaymentDetails {
-  Invoice?: {
-    Id?: string | number;
-    Status?: string;
-    ExternalIdentifier?: string | null;
-    MetaData?: Record<string, string | null> | null;
-  };
-  Transaction?: {
-    Status?: string;
-    PaymentId?: string;
-    PaymentMethod?: string;
-    Card?: { Number?: string | null } | null;
-    Error?: { Code?: string; Message?: string } | null;
-  };
-  Amount?: { BaseCurrency?: string; ValueInBaseCurrency?: number | string };
+/* What MyFatoorah says about a payment, in one shape whichever API answered. */
+export interface GatewayResult {
+  invoiceId: string;
+  paymentId: string | null;
+  invoiceStatus: string; // PAID | PENDING | CANCELED
+  txStatus: string; // SUCCESS | FAILED | CANCELED | INPROGRESS | AUTHORIZE | ""
+  amount: number | null;
+  currency: string;
+  last4: string | null;
+  reason: string | null;
 }
 
-export type Verified =
-  | {
-      status: "paid";
-      ref: string;
-      invoiceId: string;
-      paymentId: string;
-      choice: BookingChoice;
-      total: number;
-      pct: number;
-      last4: string;
-      methodName: string;
-    }
-  | { status: "unpaid"; message: string };
+const last4 = (n?: string | null) => {
+  const d = (n ?? "").replace(/\D/g, "");
+  return d.length >= 4 ? d.slice(-4) : null;
+};
 
-export async function verifyPayment(paymentId: string): Promise<Verified> {
+/* After the redirect (we only have the paymentId): v3 Get Payment Details. */
+export async function lookupByPaymentId(paymentId: string): Promise<GatewayResult> {
   if (!/^[A-Za-z0-9-]{4,64}$/.test(paymentId)) throw new PaymentError("That payment reference doesn't look right.", 400);
-  let d: PaymentDetails;
+  let d: {
+    Invoice?: { Id?: string | number; Status?: string };
+    Transaction?: { Status?: string; PaymentId?: string; Card?: { Number?: string | null } | null; Error?: { Message?: string } | null };
+    Amount?: { BaseCurrency?: string; ValueInBaseCurrency?: number | string };
+  };
   try {
-    d = await call<PaymentDetails>(`/v3/payments/${encodeURIComponent(paymentId)}`, { method: "GET" });
+    d = await call(`/v3/payments/${encodeURIComponent(paymentId)}`, { method: "GET" });
   } catch (e) {
     if (e instanceof PaymentError && e.status === 503) throw e;
     throw new PaymentError("We couldn't find that payment with MyFatoorah. Nothing was marked as paid.", 404);
   }
-
-  const invoicePaid = d.Invoice?.Status?.toUpperCase() === "PAID";
-  const txOk = d.Transaction?.Status?.toUpperCase() === "SUCCESS";
-  if (!invoicePaid || !txOk) {
-    return {
-      status: "unpaid",
-      message: d.Transaction?.Error?.Message || "The payment wasn't completed. Nothing was charged.",
-    };
-  }
-
-  // Paid, but was it a Splash booking, for the right amount?
-  const choice = fromMeta(d.Invoice?.MetaData);
-  const ref = d.Invoice?.ExternalIdentifier ?? "";
-  if (!choice || !/^SPL-\d{5}$/.test(ref)) throw new PaymentError("This payment isn't a Splash booking.", 409);
-  const q = quote(choice.seasonId, choice.periodId, choice.groupIds.length);
-  const paid = Number(d.Amount?.ValueInBaseCurrency);
-  if (d.Amount?.BaseCurrency !== "KWD" || Math.abs(paid - q.total) > 0.0005) {
-    console.error(`Amount mismatch for ${ref}: paid ${paid} ${d.Amount?.BaseCurrency}, expected ${q.total} KWD`);
-    throw new PaymentError("The amount paid doesn't match the booking. Please contact the club.", 409);
-  }
-
-  const digits = (d.Transaction?.Card?.Number ?? "").replace(/\D/g, "");
+  const amount = Number(d.Amount?.ValueInBaseCurrency);
   return {
-    status: "paid",
-    ref,
     invoiceId: String(d.Invoice?.Id ?? ""),
     paymentId: d.Transaction?.PaymentId ?? paymentId,
-    choice,
-    total: q.total,
-    pct: Math.round(q.rate * 100),
-    last4: digits.length >= 4 ? digits.slice(-4) : "",
-    methodName: d.Transaction?.PaymentMethod ?? "",
+    invoiceStatus: (d.Invoice?.Status ?? "").toUpperCase(),
+    txStatus: (d.Transaction?.Status ?? "").toUpperCase(),
+    amount: Number.isFinite(amount) ? amount : null,
+    currency: d.Amount?.BaseCurrency ?? "",
+    last4: last4(d.Transaction?.Card?.Number),
+    reason: d.Transaction?.Error?.Message ?? null,
   };
 }
 
-/* ---- Step 3 (backup): MyFatoorah's webhook, signed with the portal's webhook secret ---- */
+/* For the reconcile job (we only have the invoice id): v2 GetPaymentStatus with KeyType InvoiceId. */
+export async function lookupByInvoiceId(invoiceId: string): Promise<GatewayResult> {
+  const d = await call<{
+    InvoiceId?: number | string;
+    InvoiceStatus?: string;
+    InvoiceValue?: number | string;
+    InvoiceTransactions?: { TransactionStatus?: string; PaymentId?: string; Currency?: string; CardNumber?: string; Error?: string | null }[];
+  }>("/v2/GetPaymentStatus", { method: "POST", body: { Key: invoiceId, KeyType: "InvoiceId" } });
+  const txs = d.InvoiceTransactions ?? [];
+  const norm = (s?: string) => {
+    const v = (s ?? "").toUpperCase();
+    return v === "SUCCSS" || v === "SUCCESS" ? "SUCCESS" : v === "CANCELLED" ? "CANCELED" : v;
+  };
+  const tx = txs.find((t) => norm(t.TransactionStatus) === "SUCCESS") ?? txs[txs.length - 1];
+  const amount = Number(d.InvoiceValue);
+  return {
+    invoiceId: String(d.InvoiceId ?? invoiceId),
+    paymentId: tx?.PaymentId ?? null,
+    invoiceStatus: (d.InvoiceStatus ?? "").toUpperCase(),
+    txStatus: norm(tx?.TransactionStatus),
+    amount: Number.isFinite(amount) ? amount : null,
+    currency: tx?.Currency ?? "KWD",
+    last4: last4(tx?.CardNumber),
+    reason: tx?.Error ?? null,
+  };
+}
+
+/* ---- MyFatoorah's webhook, signed with the portal's webhook secret ---- */
 
 type Flat = Record<string, unknown>;
 

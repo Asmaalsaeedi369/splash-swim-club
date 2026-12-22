@@ -9,7 +9,7 @@ import { Icon, type IconName } from "@/components/Icon";
 import { PayButton } from "@/components/PayButton";
 import { PaymentCard } from "@/components/PaymentCard";
 import { StepHeader } from "@/components/StepHeader";
-import { type PayMethod, useBooking, useStepGuard, useSummary } from "@/lib/booking";
+import { type PayMethod, bookingKeyOf, useBooking, useStepGuard, useSummary } from "@/lib/booking";
 
 const METHODS: { id: PayMethod; name: string; icon: IconName }[] = [
   { id: "knet", name: "KNET", icon: "bank" },
@@ -18,6 +18,19 @@ const METHODS: { id: PayMethod; name: string; icon: IconName }[] = [
 ];
 
 const TEST_MODE = process.env.NEXT_PUBLIC_PAYMENTS_LIVE !== "true";
+
+interface PayAnswer {
+  paymentUrl?: string;
+  expired?: boolean;
+  alreadyPaid?: boolean;
+}
+
+async function postJSON<T>(url: string, body: unknown, okStatuses: number[] = []): Promise<T> {
+  const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
+  if (!res.ok && !okStatuses.includes(res.status)) throw new Error(data.error || "Something went wrong. Please try again.");
+  return data;
+}
 
 /* Step 5: review & pay. The card is typed on MyFatoorah's page, never here. */
 export default function PayPage() {
@@ -37,24 +50,38 @@ export default function PayPage() {
   if (!ready || !s.childrenDone) return null;
   const method = booking.method ?? "knet";
 
+  /* Save the booking on the server (status: unpaid) unless this exact one is already saved. */
+  async function savedBookingId(fresh = false): Promise<string> {
+    const key = bookingKeyOf(booking);
+    if (!fresh && booking.bookingId && booking.bookingKey === key) return booking.bookingId;
+    const data = await postJSON<{ booking?: { id: string } }>("/api/bookings", {
+      seasonId: booking.seasonId,
+      periodId: booking.periodId,
+      shiftId: booking.shiftId,
+      children: booking.children.map((c) => ({ name: c.name.trim(), groupId: c.groupId })),
+    });
+    if (!data.booking) throw new Error("Couldn't save the booking.");
+    update({ bookingId: data.booking.id, bookingKey: key });
+    return data.booking.id;
+  }
+
   async function pay() {
     setPaying(true);
     setError(null);
     try {
-      // Only the choices go to our server; it works out the price itself.
-      const res = await fetch("/api/pay", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          seasonId: booking.seasonId,
-          periodId: booking.periodId,
-          shiftId: booking.shiftId,
-          groupIds: booking.children.map((c) => c.groupId),
-          method,
-        }),
-      });
-      const data = (await res.json().catch(() => ({}))) as { paymentUrl?: string; error?: string };
-      if (!res.ok || !data.paymentUrl) throw new Error(data.error || "Couldn't start the payment.");
+      // Only the booking's id and the chosen method go out: the server takes the amount from the booking row.
+      let id = await savedBookingId();
+      let data = await postJSON<PayAnswer>("/api/pay", { bookingId: id, method }, [409]);
+      if (data.expired) {
+        // The 30-minute hold ran out: save a fresh booking and try once more.
+        id = await savedBookingId(true);
+        data = await postJSON<PayAnswer>("/api/pay", { bookingId: id, method });
+      }
+      if (data.alreadyPaid) {
+        window.location.assign(`/pay/return?booking=${encodeURIComponent(id)}`);
+        return;
+      }
+      if (!data.paymentUrl) throw new Error("Couldn't start the payment.");
       update({ paid: false, lastRef: null });
       window.location.assign(data.paymentUrl); // off to MyFatoorah's secure page
     } catch (e) {

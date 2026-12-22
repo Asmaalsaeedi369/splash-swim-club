@@ -4,88 +4,107 @@ import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { ActionBar } from "@/components/ActionBar";
 import { Icon } from "@/components/Icon";
-import { type PayMethod, useBooking } from "@/lib/booking";
+import { type PayMethod, bookingKeyOf, useBooking } from "@/lib/booking";
 import { addBooking, loadBookings } from "@/lib/tracking";
 
-interface Paid {
-  status: "paid";
+interface ServerBooking {
+  id: string;
   ref: string;
-  choice: { seasonId: string; periodId: string; shiftId: string; groupIds: string[]; method: PayMethod };
-  total: number;
-  pct: number;
-  last4: string;
+  status: "unpaid" | "payment_pending" | "paid" | "failed" | "expired";
+  seasonId: string;
+  periodId: string;
+  shiftId: string;
+  amount: number;
+  discountPct: number;
+  paidAt: string | null;
+  method: PayMethod | null;
+  last4: string | null;
+  children: { name: string; groupId: string }[];
 }
-type Result = Paid | { status: "unpaid"; message: string } | { error: string };
+interface Answer {
+  outcome?: "paid" | "duplicate_payment" | "amount_mismatch" | "failed" | "pending";
+  reason?: string | null;
+  booking?: ServerBooking | null;
+  error?: string;
+}
+
+const MESSAGES: Record<string, string> = {
+  failed: "The payment wasn't completed. Nothing was charged.",
+  pending: "MyFatoorah hasn't confirmed this payment yet. If money left your account, the booking will update by itself.",
+  amount_mismatch: "The amount paid doesn't match the booking. The club has been flagged to check it; please contact them.",
+};
 
 /* MyFatoorah sends the parent back here with ?paymentId=…
-   That id is only a claim: the server checks it with MyFatoorah before anything is marked paid. */
+   That id is only a claim: the server asks MyFatoorah, and the database decides the booking's status. */
 export default function PayReturnPage() {
   const router = useRouter();
   const { booking, ready, update } = useBooking();
   const [problem, setProblem] = useState<string | null>(null);
+  const [canRecheck, setCanRecheck] = useState(false);
   const started = useRef(false);
 
   useEffect(() => {
     if (!ready || started.current) return;
     started.current = true;
-    const paymentId = new URLSearchParams(window.location.search).get("paymentId");
-    if (!paymentId) {
+    const params = new URLSearchParams(window.location.search);
+    const paymentId = params.get("paymentId");
+    const bookingId = params.get("booking");
+    if (!paymentId && !bookingId) {
       setProblem("No payment came back from MyFatoorah. Nothing was charged.");
       return;
     }
     (async () => {
-      let r: Result;
+      let r: Answer;
       try {
         const res = await fetch("/api/pay/verify", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ paymentId }),
+          body: JSON.stringify(paymentId ? { paymentId } : { bookingId }),
         });
-        r = (await res.json().catch(() => ({ error: "Couldn't check the payment." }))) as Result;
+        r = (await res.json().catch(() => ({ error: "Couldn't check the payment." }))) as Answer;
       } catch {
-        r = { error: "Couldn't reach the server to check the payment. Check your connection and reload this page." };
+        r = { error: "Couldn't reach the server to check the payment. Check your connection and try again." };
       }
-      if ("error" in r) return setProblem(r.error);
-      if (r.status !== "paid") return setProblem(r.message);
+      if (r.error) {
+        setCanRecheck(true);
+        return setProblem(r.error);
+      }
+      const b = r.booking;
+      if (!b || b.status !== "paid") {
+        setCanRecheck(r.outcome === "pending");
+        return setProblem((r.outcome && MESSAGES[r.outcome]) || r.reason || MESSAGES.failed);
+      }
 
-      // Paid and confirmed by MyFatoorah. Names never left the phone; fall back if this tab lost them.
-      const c = r.choice;
-      const same =
-        booking.seasonId === c.seasonId &&
-        booking.periodId === c.periodId &&
-        booking.shiftId === c.shiftId &&
-        booking.children.map((k) => k.groupId).join(",") === c.groupIds.join(",");
-      const children = c.groupIds.map((groupId, i) => ({
-        name: (same && booking.children[i]?.name.trim()) || `Child ${i + 1}`,
-        groupId,
-      }));
-      if (!loadBookings().some((b) => b.ref === r.ref)) {
+      // Paid, as recorded in the database. Keep a copy on this phone for "My bookings".
+      if (!loadBookings().some((x) => x.ref === b.ref)) {
         addBooking({
-          ref: r.ref,
-          at: Date.now(),
-          seasonId: c.seasonId,
-          periodId: c.periodId,
-          shiftId: c.shiftId,
-          kids: children.map((k) => ({ name: k.name, groupId: k.groupId })),
-          total: r.total,
-          pct: r.pct,
-          method: c.method,
-          last4: r.last4,
+          ref: b.ref,
+          at: b.paidAt ? Date.parse(b.paidAt) : Date.now(),
+          seasonId: b.seasonId,
+          periodId: b.periodId,
+          shiftId: b.shiftId,
+          kids: b.children,
+          total: Number(b.amount),
+          pct: b.discountPct,
+          method: b.method ?? "card",
+          last4: b.last4 ?? "",
         });
       }
-      update({
-        seasonId: c.seasonId,
-        periodId: c.periodId,
-        shiftId: c.shiftId,
-        groupIds: Array.from(new Set(c.groupIds)),
-        children,
-        method: c.method,
+      const next = {
+        seasonId: b.seasonId,
+        periodId: b.periodId,
+        shiftId: b.shiftId,
+        groupIds: Array.from(new Set(b.children.map((c) => c.groupId))),
+        children: b.children,
+        method: b.method ?? booking.method,
         paid: true,
-        lastRef: r.ref,
-      });
+        lastRef: b.ref,
+        bookingId: b.id,
+      };
+      update({ ...next, bookingKey: bookingKeyOf({ ...booking, ...next }) });
       router.replace("/done");
     })();
-  }, [ready, booking.children, update, router]);
+  }, [ready, booking, update, router]);
 
   const canRetry = !!(booking.seasonId && booking.children.length);
 
@@ -115,8 +134,8 @@ export default function PayReturnPage() {
 
       {problem && (
         <ActionBar
-          label={canRetry ? "Try again" : "Back to seasons"}
-          onNext={() => router.replace(canRetry ? "/pay" : "/")}
+          label={canRecheck ? "Check again" : canRetry ? "Try again" : "Back to seasons"}
+          onNext={() => (canRecheck ? window.location.reload() : router.replace(canRetry ? "/pay" : "/"))}
         />
       )}
     </main>
